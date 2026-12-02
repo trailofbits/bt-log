@@ -95,6 +95,38 @@ Useful options:
 --no-count
 ```
 
+## SQLite proof archive (fresh log, single writer)
+
+Use a new archive, an empty log with a published signed size-zero checkpoint,
+reset local submission bookkeeping, and an exclusive append endpoint. Do not
+point this mode at an existing log. The key is the **public** Go note verifier,
+not the witness key. This checks the log signature, not witness policy.
+
+```bash
+go build -o "$HOME/.local/bin/bt-log-read-batch" ./cmd/bt-log-read-batch
+uv run scripts/query_pypi_bigquery.py submit --db pypi_entries.db \
+  --proof-db proofs.db --log-public-key public.key --submit-concurrency 1 \
+  --proof-reader "$HOME/.local/bin/bt-log-read-batch"
+uv run scripts/query_pypi_bigquery.py export-proof --proof-db proofs.db 123 > 123.tlog-proof
+```
+
+The writer stores one signed checkpoint per batch and verifies each leaf and
+inclusion path before committing. Keep both databases together when taking
+backups (stop the writer first). A pending manifest is durable **before** the
+POST. If interrupted, rerun the same command: it finishes local bookkeeping or
+reads public tiles to reconstruct and verify a completely published batch. It
+never retries an uncertain POST. If only part (or none) of the batch is visible,
+the command exits nonzero and keeps the manifest; retry after publication. If the
+gap persists, stop the writer and reconcile manually. Do not clear the journal
+to force a retry. The proof DB lock is advisory; it does not exclude other
+clients of the log API.
+
+For the sync wrapper, set `BT_LOG_PUBLIC_KEY` in the user service environment.
+`PYPI_PROOF_DB` and `BT_LOG_PROOF_READER` override the archive and helper paths.
+
+Run `scripts/test_proof_db.py` with the ingestion script's Python dependencies
+and Go on PATH. It builds temporary test binaries and runs only on localhost.
+
 ## 3. Submit to bt-log
 
 Submit processed, unlogged entries to `bt-log` using the bulk append API:

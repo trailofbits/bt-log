@@ -29,13 +29,18 @@ import json
 import logging
 import os
 import sqlite3
+import sys
 import time
+from contextlib import closing
 from collections import defaultdict
 from concurrent.futures import Future, ThreadPoolExecutor, as_completed
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from decimal import Decimal, ROUND_HALF_UP
+from pathlib import Path
 from urllib.parse import urljoin
+
+import proof_db
 
 import google.auth
 import google.auth.credentials
@@ -182,7 +187,11 @@ def parse_args():
         default=int(os.environ.get("PYPI_INGEST_SUBMIT_CONCURRENCY", "1")),
         help="number of bulk append requests to keep in flight (default: $PYPI_INGEST_SUBMIT_CONCURRENCY or 1)",
     )
-    submit.add_argument(
+    storage = submit.add_mutually_exclusive_group()
+    storage.add_argument('--proof-db', help='SQLite proof archive for a fresh, single-writer log')
+    submit.add_argument('--log-public-key', help='path to the log public note verifier (required with --proof-db)')
+    submit.add_argument('--proof-reader', default='bt-log-read-batch', help='read-only recovery executable')
+    storage.add_argument(
         "--proof-dir",
         help="store C2SP .tlog-proof inclusion proof files for successfully submitted entries under this directory",
     )
@@ -193,6 +202,9 @@ def parse_args():
         help="clear local submission status so entries can be submitted to bt-log again",
     )
     add_common_args(reset_submit)
+    export = sub.add_parser('export-proof', help='write one C2SP proof to stdout')
+    export.add_argument('--proof-db', required=True)
+    export.add_argument('index', type=int)
     return p.parse_args()
 
 
@@ -1310,9 +1322,73 @@ def store_submitted_proofs(
     return stored, skipped
 
 
+def submit_to_archive(conn, args):
+    if args.submit_concurrency != 1 or args.submit_batch_size < 1 or not args.log_public_key:
+        raise SystemExit('--proof-db requires one in-flight batch, a positive batch size and --log-public-key')
+    verifier = Path(args.log_public_key).read_text().strip()
+    with proof_db.open_archive(args.proof_db, verifier, args.db) as archive, httpx.Client(timeout=args.timeout) as client:
+        submitted = 0
+        while True:
+            pending = archive.execute('SELECT first_idx,manifest FROM pending').fetchone()
+            size = archive.execute('SELECT COALESCE(MAX(size),0) FROM checkpoints').fetchone()[0]
+            if pending:
+                first, encoded = pending
+                manifest = json.loads(encoded)
+                if size == first:  # no proof transaction survived; reconcile without an append
+                    raw, results = proof_db.recover(args, first, len(manifest))
+                    proof_db.save_batch(archive, first, manifest, raw, results, verifier)
+                elif size != first + len(manifest):
+                    raise RuntimeError('pending range conflicts with stored checkpoint')
+            else:
+                if args.max_submit is not None and submitted >= args.max_submit:
+                    return
+                cursor = get_submit_cursor(conn)
+                expected_cursor = archive.execute('SELECT upload_time, filename FROM progress').fetchone()
+                if cursor != expected_cursor:
+                    raise RuntimeError('submission cursor differs from archive; check for mismatched DB backups')
+                if size == 0 and conn.execute('SELECT 1 FROM logged_entries LIMIT 1').fetchone():
+                    raise RuntimeError('fresh archive requires reset submission bookkeeping')
+                limit = args.submit_batch_size if args.max_submit is None else min(args.submit_batch_size, args.max_submit - submitted)
+                batch = load_unlogged_entries(conn, limit, cursor)
+                if not batch:
+                    return
+                # This mode is for an exclusive writer, never an existing unrelated tree.
+                resp = client.get(urljoin(args.log_url.rstrip('/') + '/', 'checkpoint'))
+                resp.raise_for_status()
+                observed = proof_db.checkpoint(resp.content, verifier)
+                expected = archive.execute('SELECT note FROM checkpoints WHERE size=?', (size,)).fetchone()
+                if observed != (proof_db.checkpoint(expected[0], verifier) if expected else (0, hashlib.sha256(b'').digest())):
+                    raise RuntimeError('published checkpoint differs from archive; not submitting')
+                first = size
+                manifest = [(entry_payload(e), e.upload_time) for e in batch]
+                with archive:
+                    archive.execute('INSERT INTO pending VALUES(1,?,?)', (first, json.dumps(manifest)))
+                # POST exactly once. A timeout is ambiguous, not permission to append again.
+                result = submit_entries_bulk(client, build_bulk_append_url(args.log_url), batch, 1, 0)
+                rows = {e.filename: (idx, result.proofs[idx]) for e, idx, err in result.results if not err and idx is not None}
+                proof_db.save_batch(archive, first, manifest, proof_db.b64(result.checkpoint), rows, verifier)
+            # Idempotent if interrupted between committing either DB or clearing pending.
+            indices = dict(archive.execute('SELECT filename,idx FROM proofs WHERE idx>=? AND idx<?',
+                                           (first, first + len(manifest))))
+            entries = [LogEntry(p['filename'], p['checksum'].removeprefix('sha256:'), t) for p, t in manifest]
+            record_submit_batch(conn, entries, [(e, indices[e.filename]) for e in entries])
+            with archive:
+                archive.execute('INSERT OR REPLACE INTO progress VALUES(1,?,?)',
+                                (entries[-1].upload_time, entries[-1].filename))
+                archive.execute('DELETE FROM pending')
+            submitted += len(entries)
+            log.info('committed %d proofs through tree size %d', len(entries), first + len(entries))
+
+
 def run_submit(args) -> None:
     CONSOLE.print(f"Opening SQLite database: {args.db}")
     conn = init_db(args.db)
+    if args.proof_db:
+        try:
+            submit_to_archive(conn, args)
+        finally:
+            conn.close()
+        return
     progress_total = None
     if args.submit_concurrency < 1:
         raise SystemExit("--submit-concurrency must be at least 1")
@@ -1339,6 +1415,8 @@ def run_submit(args) -> None:
             succeeded, failed = submit_batches(conn, client, bulk_append_url, args, progress, task)
     conn.close()
     CONSOLE.print(f"Done: submitted={succeeded}, submit_failed={failed}")
+    if failed:
+        raise SystemExit(1)
 
 
 def _since_to_upload_time(since: str | None) -> str | None:
@@ -1356,6 +1434,11 @@ def _since_to_upload_time(since: str | None) -> str | None:
 
 def main():
     args = parse_args()
+    if args.command == 'export-proof':
+        uri = Path(args.proof_db).resolve().as_uri() + '?mode=ro'
+        with closing(sqlite3.connect(uri, uri=True)) as db:
+            sys.stdout.buffer.write(proof_db.export_proof(db, args.index))
+        return
     logging.getLogger().setLevel(args.log_level.upper())
     # httpx logs every request at INFO, which breaks Rich's live progress display.
     # Keep third-party HTTP logs quiet unless explicitly debugging them in code.

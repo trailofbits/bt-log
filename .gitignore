@@ -4,3 +4,4 @@ witness.db
 bundle
 log-output
 deploy/.env
+__pycache__/
